@@ -10,6 +10,11 @@ Features
 Fixes
 ^^^^^
 - The minimum supported Python version is now 3.9.
+- `String` fields with a fixed ``size`` or ``max_len`` now enforce the limit on
+  encoded bytes rather than character count, so multibyte encodings (e.g.
+  UTF-8, UTF-16) no longer overflow the declared width and shift subsequent
+  fields. Truncation happens on a valid codec boundary (never splitting a code
+  point or UTF-16 surrogate pair) and padding fills the field exactly.
 
 v0.4.2
 ------

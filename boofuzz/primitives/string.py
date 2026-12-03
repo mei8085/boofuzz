@@ -1,3 +1,4 @@
+import codecs
 import itertools
 import math
 import random
@@ -19,13 +20,13 @@ class String(Fuzzable):
     :type default_value: str
     :param default_value: Value used when the element is not being fuzzed - should typically represent a valid value.
     :type size: int, optional
-    :param size: Static size of this field, leave None for dynamic, defaults to None
+    :param size: Static size of this field in encoded bytes, leave None for dynamic, defaults to None
     :type padding: chr, optional
     :param padding: Value to use as padding to fill static field size, defaults to "\\x00"
     :type encoding: str, optional
     :param encoding: String encoding, ex: utf_16_le for Microsoft Unicode, defaults to ascii
     :type max_len: int, optional
-    :param max_len: Maximum string length, defaults to None
+    :param max_len: Maximum length of the field in encoded bytes, defaults to None
     :type fuzzable: bool, optional
     :param fuzzable: Enable/disable fuzzing of this primitive, defaults to true
     """
@@ -191,6 +192,9 @@ class String(Fuzzable):
         if self.size is not None:
             self.max_len = self.size
         self.encoding = encoding
+        # Canonical codec name, used to recognize encoding families (e.g. utf-16)
+        # whose code units span multiple bytes.
+        self._codec_name = codecs.lookup(encoding).name
         self.padding = padding
         if isinstance(padding, str):
             self.padding = self.padding.encode(self.encoding)
@@ -253,6 +257,10 @@ class String(Fuzzable):
                     break
 
     def _adjust_mutation_for_size(self, fuzz_value):
+        # This trims the mutation in character space and keeps the generated
+        # mutation sequence (and therefore num_mutations) identical for every
+        # encoding. The authoritative, encoding-aware limit is enforced on the
+        # encoded bytes in encode(), where multibyte code points are kept intact.
         if self.max_len is not None and self.max_len < len(fuzz_value):
             return fuzz_value[: self.max_len]
         else:
@@ -286,10 +294,56 @@ class String(Fuzzable):
 
     def encode(self, value, mutation_context=None):
         value = value.encode(self.encoding, "replace")
-        # pad undersized library items.
+        if self.max_len is not None and len(value) > self.max_len:
+            # Enforce the declared limit on encoded bytes, never splitting a
+            # multibyte code point, so the field cannot overflow its width.
+            value = self._truncate_to_valid_byte_boundary(value, self.max_len)
         if self.size is not None and len(value) < self.size:
-            value += self.padding * (self.size - len(value))
+            # Pad to the fixed width with whole padding units first and fill any
+            # remaining bytes with a partial unit, so the result stays in bounds
+            # even when the padding itself is a multibyte sequence.
+            padding_needed = self.size - len(value)
+            if self.padding:
+                value += self.padding * (padding_needed // len(self.padding))
+                value += self.padding[: padding_needed % len(self.padding)]
         return value
+
+    def _truncate_to_valid_byte_boundary(self, data, max_bytes):
+        """Truncate encoded ``data`` to at most ``max_bytes`` bytes.
+
+        The cut is always placed on a boundary of the configured encoding, so
+        the returned bytes remain a legal, decodable sequence instead of a
+        fragment of a multibyte code point (e.g. half of a UTF-8 sequence or one
+        half of a UTF-16 surrogate pair).
+        """
+        limit = min(len(data), max_bytes)
+        if limit <= 0:
+            return b""
+        candidate = data[:limit]
+        try:
+            candidate.decode(self.encoding)
+        except UnicodeError as exception:
+            candidate = candidate[: exception.start]
+            # In UTF-16 the cut may fall between the two code units of a
+            # surrogate pair: what remains ends in a lone high surrogate, which
+            # is a complete code unit but not an interpretable code point. Drop
+            # it so the truncated value still decodes to a valid string prefix.
+            if self._codec_name == "utf-16" and len(candidate) >= 2 and self._ends_in_lone_high_surrogate(candidate):
+                candidate = candidate[:-2]
+        return candidate
+
+    def _ends_in_lone_high_surrogate(self, data):
+        """Return True if the final UTF-16 code unit of ``data`` is a high
+        surrogate without its low-surrogate partner.
+
+        The code unit is inspected numerically rather than decoded, because a
+        lone low surrogate would itself raise on a strict decode.
+        """
+        if self.encoding.endswith("be") or self.encoding.endswith(">"):
+            code_unit = (data[-2] << 8) | data[-1]
+        else:
+            code_unit = data[-1] << 8 | data[-2]
+        return 0xD800 <= code_unit <= 0xDBFF
 
     def num_mutations(self, default_value):
         """
