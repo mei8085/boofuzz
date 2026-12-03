@@ -10,6 +10,11 @@ Features
 Fixes
 ^^^^^
 - The minimum supported Python version is now 3.9.
+- Fixed the local process monitor deadlocking on targets whose output exceeds
+  the pipe buffer: stdout/stderr are now drained continuously in background
+  threads, so a crashed target is detected as dead and its full output is
+  recorded in the crash synopsis and crash bin instead of being mistaken for
+  an alive process.
 
 v0.4.2
 ------

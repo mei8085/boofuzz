@@ -86,6 +86,91 @@ class DebuggerThreadSimple(threading.Thread):
         self.exit_status = None
         self.log_level = log_level
         self._process = None
+        # Background threads draining the target's stdout/stderr pipes. They
+        # must keep reading for the whole lifetime of the process so a target
+        # that produces more output than a pipe can hold never blocks on a
+        # full pipe and is therefore never mistaken for an alive, healthy
+        # process after it has actually crashed.
+        self._output_reader_threads = []
+        self._output_chunks = []
+        self._error_chunks = []
+        # Which captured pipes exist, so empty (b"") output is distinguished
+        # from a pipe that was never opened (None), matching communicate().
+        self._stdout_captured = False
+        self._stderr_captured = False
+        # Ensures the crash synopsis of one target run is persisted only once
+        # even though post_send() may be called several times in a row.
+        self._crash_recorded = False
+
+    @staticmethod
+    def _drain_pipe(pipe, chunks):
+        """Read everything emitted on pipe until EOF, appending each chunk.
+
+        Runs in a background thread. Reading chunk-by-chunk keeps working for
+        targets that emit output multiple times over their lifetime and makes
+        the complete output available as crash binning evidence once the
+        process exits.
+        """
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            pipe.close()
+
+    def _start_output_readers(self):
+        """Spawn daemon threads that continuously drain stdout and stderr."""
+        if not self.capture_output or self._process is None:
+            return
+
+        if self._process.stdout is not None:
+            self._stdout_captured = True
+            self._output_reader_threads.append(self._spawn_pipe_reader(self._process.stdout, self._output_chunks))
+        if self._process.stderr is not None:
+            self._stderr_captured = True
+            self._output_reader_threads.append(self._spawn_pipe_reader(self._process.stderr, self._error_chunks))
+
+    def _spawn_pipe_reader(self, stream, chunks):
+        reader = threading.Thread(
+            target=self._drain_pipe,
+            args=(stream, chunks),
+            name="boofuzz-target-output-reader",
+        )
+        reader.daemon = True
+        reader.start()
+        return reader
+
+    def _collect_captured_output(self):
+        """Join the output readers and return (stdout, stderr) as bytes.
+
+        Waits at most POPEN_COMMUNICATE_TIMEOUT_FOR_ALREADY_DEAD_TASK seconds,
+        preserving the previous timeout semantics: if a pipe never reaches EOF
+        (e.g. an unrelated process inherited the file descriptor), the output
+        collected so far is still returned instead of dropping the crash
+        evidence.
+        """
+        if not self.capture_output:
+            return None, None
+
+        deadline = time.monotonic() + POPEN_COMMUNICATE_TIMEOUT_FOR_ALREADY_DEAD_TASK
+        for reader in self._output_reader_threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            reader.join(remaining)
+
+        stuck = [reader for reader in self._output_reader_threads if reader.is_alive()]
+        if stuck and self._process is not None:
+            self.process_monitor.log(
+                msg="Expired waiting for process {0} output pipes to close".format(self._process.pid),
+                level=1,
+            )
+
+        outdata = b"".join(self._output_chunks) if self._stdout_captured else None
+        errdata = b"".join(self._error_chunks) if self._stderr_captured else None
+        return outdata, errdata
 
     def log(self, msg="", level=1):
         """
@@ -124,6 +209,11 @@ class DebuggerThreadSimple(threading.Thread):
                     file=sys.stderr,
                 )
                 return False
+            # Drain the pipes right away. Waiting until the process exits to
+            # read them deadlocks once the output exceeds the pipe buffer: the
+            # target then blocks on write while this thread blocks on waitpid,
+            # so a crashed target keeps being reported as alive.
+            self._start_output_readers()
         if self.proc_name:
             self.log("done. waiting for start command to terminate.")
             os.waitpid(self._process.pid, 0)
@@ -168,23 +258,15 @@ class DebuggerThreadSimple(threading.Thread):
         else:
             reason = default_reason
 
-        outdata = None
-        errdata = None
-        try:
-            if self._process is not None:
-                outdata, errdata = self._process.communicate(timeout=POPEN_COMMUNICATE_TIMEOUT_FOR_ALREADY_DEAD_TASK)
-        except subprocess.TimeoutExpired:
-            self.process_monitor.log(
-                msg="Expired waiting for process {0} to terminate".format(self._process.pid), level=1
-            )
+        outdata, errdata = self._collect_captured_output()
 
         msg = "[{0}] Crash. Exit code: {1}. Reason - {2}\n".format(
             time.strftime("%I:%M.%S"), self.exit_status if self.exit_status is not None else "<unknown>", reason
         )
         if errdata is not None:
-            msg += "STDERR:\n{0}\n".format(errdata.decode("ascii"))
+            msg += "STDERR:\n{0}\n".format(errdata.decode("ascii", errors="replace"))
         if outdata is not None:
-            msg += "STDOUT:\n{0}\n".format(outdata.decode("ascii"))
+            msg += "STDOUT:\n{0}\n".format(outdata.decode("ascii", errors="replace"))
         self.process_monitor.last_synopsis = msg
 
     def watch(self):
@@ -228,14 +310,19 @@ class DebuggerThreadSimple(threading.Thread):
         if self.is_alive():
             return True
         else:
-            with open(self.process_monitor.crash_filename, "a", encoding="utf-8") as rec_file:
-                rec_file.write(self.process_monitor.last_synopsis)
+            # The session calls post_send() again through get_crash_synopsis();
+            # persist the synopsis and coredump only for the first call of this
+            # target run so the crash bin keeps one record per crash.
+            if not self._crash_recorded:
+                with open(self.process_monitor.crash_filename, "a", encoding="utf-8") as rec_file:
+                    rec_file.write(self.process_monitor.last_synopsis)
 
-            if self.process_monitor.coredump_dir is not None:
-                dest = os.path.join(self.process_monitor.coredump_dir, str(self.process_monitor.test_number))
-                src = _get_coredump_path()
+                if self.process_monitor.coredump_dir is not None:
+                    dest = os.path.join(self.process_monitor.coredump_dir, str(self.process_monitor.test_number))
+                    src = _get_coredump_path()
 
-                if src is not None:
-                    self.log("moving core dump %s -> %s" % (src, dest))
-                    os.rename(src, dest)
+                    if src is not None:
+                        self.log("moving core dump %s -> %s" % (src, dest))
+                        os.rename(src, dest)
+                self._crash_recorded = True
             return False
