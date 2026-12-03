@@ -46,6 +46,59 @@ def open_test_run(db_filename, port=constants.DEFAULT_WEB_UI_PORT, address=const
     w.server_init()
 
 
+class TransmitResult(object):
+    """Unified verdict for one send/receive transmission event.
+
+    Every transport event -- a successful exchange, a connection reset or
+    aborted error, an SSL error, or missing received data -- is classified by
+    :meth:`Session._transmit` into exactly one of three outcomes:
+
+    * :attr:`TransmitResult.PASS`: the transmission completed and any enabled
+      data check passed;
+    * :attr:`TransmitResult.INFO`: a connection reset/aborted/SSL event was
+      encountered but the active session configuration classifies it as
+      information rather than a test failure;
+    * :attr:`TransmitResult.FAIL`: a transport event or missing data is a
+      test failure. The owning test case records the failure exactly once via
+      :meth:`Session._handle_transmission_failure`.
+
+    The feature-check path (:meth:`Session.feature_check` ->
+    :meth:`Session._check_message` -> :meth:`Session.transmit_normal`) and the
+    fuzz execution path (:meth:`Session._fuzz_current_case` ->
+    :meth:`Session.transmit_normal` / :meth:`Session.transmit_fuzz`) share
+    this result type and the policy that produces it, so the same transport
+    event can no longer be adjudicated differently or produce two failure
+    records.
+    """
+
+    PASS = "pass"
+    INFO = "info"
+    FAIL = "fail"
+
+    def __init__(self, status=PASS, message="", data=b""):
+        self.status = status
+        self.message = message
+        self.data = data
+
+    @property
+    def is_pass(self):
+        return self.status == self.PASS
+
+    @property
+    def is_info(self):
+        return self.status == self.INFO
+
+    @property
+    def is_failure(self):
+        return self.status == self.FAIL
+
+    def __bool__(self):
+        return not self.is_failure
+
+    def __repr__(self):
+        return "TransmitResult(status={0!r}, message={1!r})".format(self.status, self.message)
+
+
 class Session(pgraph.Graph):
     """
     Extends pgraph.graph and provides a container for architecting protocol dialogs.
@@ -778,8 +831,184 @@ class Session(pgraph.Graph):
 
         return data
 
+    # Transmission profiles select which constructor flags govern the send
+    # phase. The feature-check target and every prep node use NORMAL; the
+    # mutated fuzz node uses FUZZ, preserving the dedicated
+    # ``ignore_connection_issues_when_sending_fuzz_data`` switch.
+    _TRANSMIT_PROFILE_NORMAL = "normal"
+    _TRANSMIT_PROFILE_FUZZ = "fuzz"
+
+    def _transport_event_message(self, exc):
+        """Build the canonical log message for a transport exception."""
+        if isinstance(exc, exception.BoofuzzTargetConnectionAborted):
+            return constants.ERR_CONN_ABORTED.format(socket_errno=exc.socket_errno, socket_errmsg=exc.socket_errmsg)
+        if isinstance(exc, exception.BoofuzzSSLError):
+            return str(exc)
+        # BoofuzzTargetConnectionReset (including ENETRESET/ETIMEDOUT/EPIPE
+        # mapped by the connection classes) uses the shared reset message.
+        return constants.ERR_CONN_RESET
+
+    def _classify_transport_event(self, exc, phase, profile):
+        """Apply the single transport-event adjudication policy.
+
+        This is the only place where connection reset, connection aborted and
+        SSL errors are mapped to a pass/info/failure verdict. Both execution
+        paths go through :meth:`_transmit` and therefore through this method.
+
+        The existing constructor parameters keep their semantics:
+
+        * send-phase reset/aborted on non-fuzzed nodes are tolerated as info
+          according to ``ignore_connection_reset`` /
+          ``ignore_connection_aborted``;
+        * send-phase reset/aborted on the fuzzed node are tolerated according
+          to ``ignore_connection_issues_when_sending_fuzz_data`` (whose
+          default is True, since targets often drop connections on invalid
+          fuzz data);
+        * SSL errors in either phase are tolerated according to
+          ``ignore_connection_ssl_errors``;
+        * receive-phase reset/aborted are failures only when
+          ``check_data_received_each_request`` is enabled -- that flag is the
+          strict "a reply must be verified" mode; otherwise they are info.
+
+        Args:
+            exc (Exception): Transport exception raised by the connection.
+            phase (str): ``"send"`` or ``"recv"``.
+            profile (str): One of the ``_TRANSMIT_PROFILE_*`` constants.
+
+        Returns:
+            TransmitResult: An INFO verdict when the configuration tolerates
+            the event, otherwise a FAIL verdict with the canonical message.
+        """
+        message = self._transport_event_message(exc)
+
+        if phase == "send":
+            if isinstance(exc, exception.BoofuzzSSLError):
+                tolerated_as_info = self._ignore_connection_ssl_errors
+            elif profile == self._TRANSMIT_PROFILE_FUZZ:
+                tolerated_as_info = self._ignore_connection_issues_when_sending_fuzz_data
+            elif isinstance(exc, exception.BoofuzzTargetConnectionAborted):
+                tolerated_as_info = self._ignore_connection_aborted
+            else:
+                tolerated_as_info = self._ignore_connection_reset
+        else:  # receive phase
+            if isinstance(exc, exception.BoofuzzSSLError):
+                tolerated_as_info = self._ignore_connection_ssl_errors
+            else:
+                tolerated_as_info = not self._check_data_received_each_request
+
+        if tolerated_as_info:
+            return TransmitResult(status=TransmitResult.INFO, message=message)
+        return TransmitResult(status=TransmitResult.FAIL, message=message)
+
+    def _transmit(self, data, profile, receive_data, check_data):
+        """Send one rendered node and optionally receive/verify its reply.
+
+        Shared implementation of the send/receive handling used by
+        :meth:`transmit_normal` (feature check and protocol prep nodes) and
+        :meth:`transmit_fuzz` (the mutated node).
+
+        Tolerated transport events are logged as info here, and the data
+        check logs its check/pass lines here, matching the historical output.
+        A failure verdict is returned (it is neither logged as a failure nor
+        raised inside this method); the test-case path converts it into a
+        single :class:`BoofuzzFailure` and records exactly one failure via
+        :meth:`_handle_transmission_failure`.
+
+        Args:
+            data (bytes): Rendered message to send.
+            profile (str): ``_TRANSMIT_PROFILE_NORMAL`` or
+                ``_TRANSMIT_PROFILE_FUZZ``.
+            receive_data (bool): Whether to attempt a receive after sending
+                (``receive_data_after_each_request`` for normal nodes,
+                ``receive_data_after_fuzz`` for the fuzzed node).
+            check_data (bool): Whether to verify that received data is
+                non-empty and log the check/pass result. Only enabled for
+                non-fuzzed nodes per the documented
+                ``check_data_received_each_request`` semantics.
+
+        Returns:
+            TransmitResult: The unified transmission verdict.
+        """
+        target = self.targets[0]
+        verdict = TransmitResult(status=TransmitResult.PASS)
+
+        try:  # send
+            target.send(data)
+            self.last_send = data
+        except (
+            exception.BoofuzzTargetConnectionReset,
+            exception.BoofuzzTargetConnectionAborted,
+            exception.BoofuzzSSLError,
+        ) as exc:
+            result = self._classify_transport_event(exc, phase="send", profile=profile)
+            if result.is_info:
+                self._fuzz_data_logger.log_info(result.message)
+                # Remember the tolerated event so the returned verdict reflects
+                # it; the receive phase still runs (historical fall-through).
+                verdict = result
+            else:
+                return result
+
+        received = b""
+        if receive_data:
+            try:  # recv
+                received = target.recv()
+            except (
+                exception.BoofuzzTargetConnectionReset,
+                exception.BoofuzzTargetConnectionAborted,
+                exception.BoofuzzSSLError,
+            ) as exc:
+                result = self._classify_transport_event(exc, phase="recv", profile=profile)
+                self.last_recv = received
+                if result.is_info:
+                    self._fuzz_data_logger.log_info(result.message)
+                return result
+
+            self.last_recv = received
+
+            if check_data:
+                self._fuzz_data_logger.log_check("Verify some data was received from the target.")
+                if not received:
+                    # Assume a crash / lost target. The caller records the
+                    # single failure record and runs monitor checks.
+                    return TransmitResult(
+                        status=TransmitResult.FAIL,
+                        message="Nothing received from target.",
+                        data=received,
+                    )
+                self._fuzz_data_logger.log_pass("Some data received from target.")
+
+        if verdict.is_info:
+            verdict.data = received
+            return verdict
+        return TransmitResult(status=TransmitResult.PASS, data=received)
+
+    @staticmethod
+    def _result_to_failure(result):
+        """Raise the canonical BoofuzzFailure for a FAIL result."""
+        if result.is_failure:
+            raise BoofuzzFailure(message=result.message)
+        return result
+
+    def _handle_transmission_failure(self, target, failure):
+        """Record a transmission failure exactly once and run passive monitors.
+
+        Shared by the feature-check case (:meth:`_check_message`) and the fuzz
+        case (:meth:`_fuzz_current_case`), so both paths count the same
+        transport event identically and feed it into the same
+        :meth:`_process_failures` counting/restart machinery.
+        """
+        self._fuzz_data_logger.log_fail(failure.message)
+        self._check_for_passively_detected_failures(target=target, failure_already_detected=True)
+
     def transmit_normal(self, sock, node, edge, callback_data, mutation_context):
         """Render and transmit a non-fuzzed node, process callbacks accordingly.
+
+        Used for protocol prep nodes in both execution paths and for the node
+        under test during :meth:`feature_check`. The transport verdict is
+        produced by the shared :meth:`_transmit` policy; a failure verdict is
+        raised as :class:`BoofuzzFailure` for the enclosing test case to record
+        exactly once.
 
         Args:
             sock (Target, optional): Socket-like object on which to transmit node
@@ -787,64 +1016,33 @@ class Session(pgraph.Graph):
             edge (pgraph.edge.edge (pgraph.edge), optional): Edge along the current fuzz path from "node" to next node.
             callback_data (bytes): Data from previous callback.
             mutation_context (MutationContext): active mutation context
+
+        Returns:
+            TransmitResult: The unified transmission result (also returned on
+            success; the method raises instead of returning a FAIL result).
         """
         if callback_data:
             data = callback_data
         else:
             data = node.render(mutation_context=mutation_context)
 
-        try:  # send
-            self.targets[0].send(data)
-            self.last_send = data
-        except exception.BoofuzzTargetConnectionReset:
-            # TODO: Switch _ignore_connection_reset for _ignore_transmission_error, or provide retry mechanism
-            if self._ignore_connection_reset:
-                self._fuzz_data_logger.log_info(constants.ERR_CONN_RESET)
-            else:
-                raise BoofuzzFailure(message=constants.ERR_CONN_RESET)
-        except exception.BoofuzzTargetConnectionAborted as e:
-            # TODO: Switch _ignore_connection_aborted for _ignore_transmission_error, or provide retry mechanism
-            msg = constants.ERR_CONN_ABORTED.format(socket_errno=e.socket_errno, socket_errmsg=e.socket_errmsg)
-            if self._ignore_connection_aborted:
-                self._fuzz_data_logger.log_info(msg)
-            else:
-                raise BoofuzzFailure(msg)
-        except exception.BoofuzzSSLError as e:
-            if self._ignore_connection_ssl_errors:
-                self._fuzz_data_logger.log_info(str(e))
-            else:
-                raise BoofuzzFailure(message=str(e))
-
-        try:  # recv
-            if self._receive_data_after_each_request:
-                self.last_recv = self.targets[0].recv()
-
-                if self._check_data_received_each_request:
-                    self._fuzz_data_logger.log_check("Verify some data was received from the target.")
-                    if not self.last_recv:
-                        # Assume a crash?
-                        raise BoofuzzFailure(message="Nothing received from target.")
-                    else:
-                        self._fuzz_data_logger.log_pass("Some data received from target.")
-        except exception.BoofuzzTargetConnectionReset:
-            if self._check_data_received_each_request:
-                raise BoofuzzFailure(message=constants.ERR_CONN_RESET)
-            else:
-                self._fuzz_data_logger.log_info(constants.ERR_CONN_RESET)
-        except exception.BoofuzzTargetConnectionAborted as e:
-            msg = constants.ERR_CONN_ABORTED.format(socket_errno=e.socket_errno, socket_errmsg=e.socket_errmsg)
-            if self._check_data_received_each_request:
-                raise BoofuzzFailure(msg)
-            else:
-                self._fuzz_data_logger.log_info(msg)
-        except exception.BoofuzzSSLError as e:
-            if self._ignore_connection_ssl_errors:
-                self._fuzz_data_logger.log_info(str(e))
-            else:
-                raise BoofuzzFailure(str(e))
+        result = self._transmit(
+            data,
+            profile=self._TRANSMIT_PROFILE_NORMAL,
+            receive_data=self._receive_data_after_each_request,
+            check_data=self._check_data_received_each_request,
+        )
+        return self._result_to_failure(result)
 
     def transmit_fuzz(self, sock, node, edge, callback_data, mutation_context):
         """Render and transmit a fuzzed node, process callbacks accordingly.
+
+        The transport verdict is produced by the same shared
+        :meth:`_transmit` policy as :meth:`transmit_normal`, using the fuzz
+        send profile and ``receive_data_after_fuzz``. A failure verdict is
+        raised as :class:`BoofuzzFailure` and recorded once by
+        :meth:`_fuzz_current_case` -- the previous double ``log_fail`` for
+        SSL/transport errors is gone.
 
         Args:
             sock (Target, optional): Socket-like object on which to transmit node
@@ -852,55 +1050,25 @@ class Session(pgraph.Graph):
             edge (pgraph.edge.edge (pgraph.edge), optional): Edge along the current fuzz path from "node" to next node.
             callback_data (bytes): Data from previous callback.
             mutation_context (MutationContext): Current mutation context.
+
+        Returns:
+            TransmitResult: The unified transmission result (also returned on
+            success; the method raises instead of returning a FAIL result).
         """
         if callback_data:
             data = callback_data
         else:
             data = self.fuzz_node.render(mutation_context)
 
-        try:  # send
-            self.targets[0].send(data)
-            self.last_send = data
-        except exception.BoofuzzTargetConnectionReset:
-            if self._ignore_connection_issues_when_sending_fuzz_data:
-                self._fuzz_data_logger.log_info(constants.ERR_CONN_RESET)
-            else:
-                raise BoofuzzFailure(message=constants.ERR_CONN_RESET)
-        except exception.BoofuzzTargetConnectionAborted as e:
-            msg = constants.ERR_CONN_ABORTED.format(socket_errno=e.socket_errno, socket_errmsg=e.socket_errmsg)
-            if self._ignore_connection_issues_when_sending_fuzz_data:
-                self._fuzz_data_logger.log_info(msg)
-            else:
-                raise BoofuzzFailure(msg)
-        except exception.BoofuzzSSLError as e:
-            if self._ignore_connection_ssl_errors:
-                self._fuzz_data_logger.log_info(str(e))
-            else:
-                raise BoofuzzFailure(str(e))
-
-        received = b""
-        try:  # recv
-            if self._receive_data_after_fuzz:
-                received = self.targets[0].recv()
-        except exception.BoofuzzTargetConnectionReset:
-            if self._check_data_received_each_request:
-                raise BoofuzzFailure(message=constants.ERR_CONN_RESET)
-            else:
-                self._fuzz_data_logger.log_info(constants.ERR_CONN_RESET)
-        except exception.BoofuzzTargetConnectionAborted as e:
-            msg = constants.ERR_CONN_ABORTED.format(socket_errno=e.socket_errno, socket_errmsg=e.socket_errmsg)
-            if self._check_data_received_each_request:
-                raise BoofuzzFailure(msg)
-            else:
-                self._fuzz_data_logger.log_info(msg)
-            pass
-        except exception.BoofuzzSSLError as e:
-            if self._ignore_connection_ssl_errors:
-                self._fuzz_data_logger.log_info(str(e))
-            else:
-                self._fuzz_data_logger.log_fail(str(e))
-                raise BoofuzzFailure(str(e))
-        self.last_recv = received
+        result = self._transmit(
+            data,
+            profile=self._TRANSMIT_PROFILE_FUZZ,
+            receive_data=self._receive_data_after_fuzz,
+            # The non-empty reply check is documented for non-fuzzed nodes;
+            # after-fuzz reception only stores whatever the target returns.
+            check_data=False,
+        )
+        return self._result_to_failure(result)
 
     def build_webapp_thread(self, port=constants.DEFAULT_WEB_UI_PORT, address=constants.DEFAULT_WEB_UI_ADDRESS):
         app.session = self
@@ -923,14 +1091,28 @@ class Session(pgraph.Graph):
     def feature_check(self):
         """Check all messages/features.
 
+        The per-message checks run through the same transmission policy and
+        case result handling as :meth:`fuzz`; with ``reuse_target_connection``
+        the single target connection is opened once for the whole check run
+        and closed afterwards, matching the fuzz loop semantics.
+
         Returns:
             None
         """
         self.total_mutant_index = 0
         self.total_num_mutations = self.num_mutations()
 
-        for path in self._iterate_protocol_message_paths():
-            self._message_check(path)
+        self.server_init()
+
+        if self._reuse_target_connection:
+            self.targets[0].open()
+        try:
+            for path in self._iterate_protocol_message_paths():
+                self._message_check(path)
+        finally:
+            if self._reuse_target_connection:
+                self.targets[0].close()
+            self._fuzz_data_logger.close_test()
 
     def fuzz(self, name=None, max_depth=None):
         """Fuzz the entire protocol tree.
@@ -1371,6 +1553,11 @@ class Session(pgraph.Graph):
                 self._fuzz_data_logger.open_test_step("Sleep between tests.")
                 self._fuzz_data_logger.log_info("sleeping for %f seconds" % self.sleep_time)
                 time.sleep(self.sleep_time)
+        except BoofuzzFailure as e:
+            # Feature check and fuzz execution share the same result handling:
+            # record the single failure and run passive monitor checks before
+            # _process_failures counts/restarts in the finally block.
+            self._handle_transmission_failure(target=target, failure=e)
         finally:
             if self._process_failures(target=target):
                 print("FAIL: {0}".format(test_case_name))
@@ -1465,8 +1652,7 @@ class Session(pgraph.Graph):
                 self._fuzz_data_logger.open_test_step("Sleep between tests.")
                 self._sleep(self.sleep_time)
         except BoofuzzFailure as e:
-            self._fuzz_data_logger.log_fail(e.message)
-            self._check_for_passively_detected_failures(target=target, failure_already_detected=True)
+            self._handle_transmission_failure(target=target, failure=e)
         finally:
             self._process_failures(target=target)
             self._fuzz_data_logger.close_test_case()
