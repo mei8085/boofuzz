@@ -29,6 +29,23 @@ Monitor Interface (BaseMonitor)
    :undoc-members:
    :show-inheritance:
 
+Additional monitor data
+=======================
+
+A monitor can return arbitrary auxiliary diagnostic data from
+:meth:`~boofuzz.monitors.BaseMonitor.retrieve_data` -- for example a raw PCAP
+capture or a monitor log dump. The Session collects this data after every test
+case, keeps it in memory for the live web interface, and stores it verbatim
+(as a full SQLite BLOB, without the truncation applied to send/receive log
+steps) in the ``monitor_data`` table of the run's result database.
+
+Open the crash/test-case details page at ``/test-case/<test-case-index>`` to
+see the data rendered as its original content in a preformatted block, along
+with a link to download the exact raw bytes. The same evidence is available
+after the run by reopening the database with ``boo open <run-*.db>``. Databases
+created by older boofuzz versions that do not contain the ``monitor_data``
+table are still supported and simply show no additional-data section.
+
 ProcessMonitor
 ==============
 

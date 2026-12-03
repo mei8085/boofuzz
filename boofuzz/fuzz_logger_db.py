@@ -3,11 +3,24 @@ import datetime
 import sqlite3
 import sys
 
-from . import data_test_case, data_test_step, exception, helpers, ifuzz_logger_backend
+from . import data_monitor_data, data_test_case, data_test_step, exception, helpers, ifuzz_logger_backend
 
 # fixup for buffer in python 3
 if sys.version_info.major > 2:
     buffer = memoryview
+
+
+# Schema for the additional diagnostic data returned by monitors via
+# BaseMonitor.retrieve_data(). Unlike the ``steps`` table, monitor data is
+# stored as a full, untruncated BLOB (it may be a large PCAP or log dump).
+MONITOR_DATA_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS monitor_data (
+    test_case_index integer,
+    monitor_name text,
+    data blob,
+    timestamp TEXT
+)
+"""
 
 
 def hex_to_hexstr(input_bytes):
@@ -23,6 +36,32 @@ def hex_to_hexstr(input_bytes):
 
 
 DEFAULT_HEX_TO_STR = hex_to_hexstr
+
+
+def coerce_monitor_data_bytes(data):
+    """Normalize monitor payloads to ``bytes`` for BLOB storage."""
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    if isinstance(data, memoryview):
+        return data.tobytes()
+    if isinstance(data, str):
+        return data.encode("utf-8", errors="replace")
+    # The monitor interface promises a serializable bytestring; fall back to
+    # a deterministic UTF-8 rendering for anything else.
+    return str(data).encode("utf-8", errors="replace")
+
+
+# Backwards-compatible private alias.
+_coerce_monitor_data_bytes = coerce_monitor_data_bytes
+
+
+def _blob_to_bytes(data):
+    """Convert a SQLite BLOB value to plain ``bytes``."""
+    if isinstance(data, memoryview):
+        return data.tobytes()
+    return data
 
 
 def get_time_stamp():
@@ -48,6 +87,12 @@ class FuzzLoggerDb(ifuzz_logger_backend.IFuzzLoggerBackend):
                 """CREATE TABLE steps (test_case_index integer, type text, description text, data blob,
                                     timestamp TEXT, is_truncated BOOLEAN)"""
             )
+
+        # The monitor_data table was introduced after the cases/steps schema.
+        # CREATE TABLE IF NOT EXISTS both creates it for new databases and
+        # migrates databases written by older boofuzz versions that lack it.
+        self._db_cursor.execute(MONITOR_DATA_TABLE_SQL)
+        self._database_connection.commit()
 
         self._current_test_case_index = 0
 
@@ -203,6 +248,41 @@ class FuzzLoggerDb(ifuzz_logger_backend.IFuzzLoggerBackend):
     def close_test(self):
         self._write_log(force=True)
 
+    def log_monitor_data(self, test_case_index, monitor_name=None, data=None):
+        """Persist raw additional diagnostic data captured by a monitor.
+
+        The data is stored verbatim in the ``monitor_data`` table without the
+        truncation applied to send/receive log steps, so large payloads (e.g.
+        full PCAP captures) round-trip completely. The row is committed
+        immediately so the evidence is durable even if the fuzz run is
+        interrupted.
+
+        Supports both ``log_monitor_data(index, monitor_name, data)`` and the
+        shorter ``log_monitor_data(index, data)`` form.
+
+        Args:
+            test_case_index (int): Index of the test case the data belongs to.
+            monitor_name (str): Name/representation of the producing monitor.
+            data (bytes | str | bytes-like): Raw captured content. Strings are
+                encoded as UTF-8.
+        """
+        if data is None:
+            # Shorthand call: log_monitor_data(test_case_index, data).
+            data = monitor_name
+            monitor_name = ""
+
+        if data is None:
+            return
+
+        data = coerce_monitor_data_bytes(data)
+
+        self._db_cursor.execute(
+            """INSERT INTO monitor_data (test_case_index, monitor_name, data, timestamp)
+               VALUES (?, ?, ?, ?)""",
+            [test_case_index, monitor_name, buffer(data), helpers.get_time_stamp()],
+        )
+        self._database_connection.commit()
+
     def _write_log(self, force=False):
         if len(self._queue) > 0:
             if self._queue_max_len > 0:
@@ -286,3 +366,73 @@ class FuzzLoggerDbReader:
         for step in failure_steps:
             failure_map[step[0]].append(step[2])
         return failure_map
+
+    def _has_monitor_data_table(self):
+        """Return True if the database contains the monitor_data table.
+
+        Databases created by older boofuzz versions only have the cases and
+        steps tables, so callers use this to stay compatible with existing
+        result libraries.
+        """
+        row = self._db_cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_data'"
+        ).fetchone()
+        return row is not None
+
+    def get_monitor_data(self, index):
+        """Return the monitor data records saved for one test case.
+
+        Records are returned in capture/insertion order as
+        :class:`~boofuzz.data_monitor_data.DataMonitorData` objects with the
+        raw BLOB content intact (no truncation). Returns an empty list when
+        the test case has no monitor data or the database predates the
+        monitor_data table.
+
+        Args:
+            index (int): Test case index.
+
+        Returns:
+            list of data_monitor_data.DataMonitorData
+        """
+        if not self._has_monitor_data_table():
+            return []
+
+        rows = self._db_cursor.execute(
+            """SELECT test_case_index, monitor_name, data, timestamp
+               FROM monitor_data WHERE test_case_index=? ORDER BY rowid""",
+            [index],
+        )
+        records = []
+        for row in rows:
+            records.append(
+                data_monitor_data.DataMonitorData(
+                    test_case_index=row[0],
+                    monitor_name=row[1] if row[1] is not None else "",
+                    data=_blob_to_bytes(row[2]),
+                    timestamp=row[3],
+                )
+            )
+        return records
+
+    @property
+    def monitor_data_map(self):
+        """Map test case index to the list of raw monitor data blobs.
+
+        Shape matches :attr:`boofuzz.sessions.session.Session.monitor_data`
+        (``{int: [bytes, ...]}``), so the live web interface and reopened
+        result databases can be handled uniformly. Older databases without a
+        monitor_data table yield an empty mapping.
+        """
+        monitor_data = collections.defaultdict(list)
+        if not self._has_monitor_data_table():
+            return dict(monitor_data)
+
+        rows = self._db_cursor.execute("SELECT test_case_index, data FROM monitor_data ORDER BY rowid")
+        for row in rows:
+            monitor_data[row[0]].append(_blob_to_bytes(row[1]))
+        return dict(monitor_data)
+
+    @property
+    def monitor_data(self):
+        """Alias for :attr:`monitor_data_map`, mirroring :attr:`failure_map`."""
+        return self.monitor_data_map

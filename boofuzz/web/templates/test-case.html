@@ -13,9 +13,31 @@
               <em>None</em>
               {% else %}
                 {% for reason in crashinfo %}
-                  <pre>{{ reason.decode('utf-8', errors='replace') }}</pre>
+                  <pre class="crash-synopsis">{{ reason | raw_text }}</pre>
                 {% endfor %}
               {% endif %}
+            </td>
+          </tr>
+        </table>
+    {% endif %}
+    {% if monitor_data %}
+        <table border=0 cellpadding=5 cellspacing=0 width="100%" class="monitor-data-table">
+          <tr bgcolor="#333333">
+            <td> <div style="font-size: 20px;">Additional Monitor Data</div> </td>
+          </tr>
+          <tr bgcolor="#111111">
+            <td>
+              {% for item in monitor_data %}
+                <div class="monitor-data-item">
+                  <div class="monitor-data-header">
+                    <strong>{{ item.monitor_name if item.monitor_name else "Monitor" }}</strong>
+                    <span class="monitor-data-size">&mdash; {{ item.data | length }} bytes</span>
+                    <a class="monitor-data-download"
+                       href="{{ url_for('test_case_monitor_data', crash_id=crash_id, data_index=loop.index0) }}">download raw</a>
+                  </div>
+                  <pre class="monitor-data">{{ item.data | raw_text }}</pre>
+                </div>
+              {% endfor %}
             </td>
           </tr>
         </table>

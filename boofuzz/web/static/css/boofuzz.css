@@ -194,3 +194,51 @@ table.test-steps .log-receive { color: darkcyan;
   word-break: break-word;
   /* end break-long-words code */
 }
+
+.crash-synopsis,
+pre.monitor-data {
+    background-color: #0a0a0a;
+    border: 1px solid #333333;
+    padding: 8px;
+    margin: 4px 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--foreground-color);
+    text-align: left;
+}
+
+.crash-synopsis {
+    color: #ff6b6b;
+}
+
+.monitor-data-table {
+    margin-top: 10px;
+}
+
+.monitor-data-item {
+    margin: 10px 0;
+}
+
+.monitor-data-header {
+    color: #FF8200;
+    margin-bottom: 2px;
+}
+
+.monitor-data-size {
+    color: var(--foreground-color);
+    margin: 0 6px;
+}
+
+.monitor-data-download {
+    font-size: 11px;
+}
+
+/* Large monitor payloads stay readable without blowing up the page layout. */
+pre.monitor-data {
+    max-height: 480px;
+    overflow: auto;
+}

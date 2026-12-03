@@ -42,6 +42,10 @@ class FuzzLogger(IFuzzLogger):
         for fuzz_logger in self._fuzz_loggers:
             fuzz_logger.log_error(description=description)
 
+    def log_monitor_data(self, test_case_index, monitor_name=None, data=None):
+        for fuzz_logger in self._fuzz_loggers:
+            fuzz_logger.log_monitor_data(test_case_index=test_case_index, monitor_name=monitor_name, data=data)
+
     def log_fail(self, description=""):
         if self._cur_test_case_id not in self.failed_test_cases:
             self.failed_test_cases[self._cur_test_case_id] = []

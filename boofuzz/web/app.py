@@ -2,7 +2,7 @@ import re
 import os
 
 import flask
-from flask import Flask, redirect, render_template
+from flask import Flask, abort, redirect, render_template, Response
 
 from .. import exception
 
@@ -23,6 +23,61 @@ def commify(number):
     return number
 
 
+@app.template_filter("raw_text")
+def raw_text_filter(value):
+    """Render arbitrary monitor/crash content as text for a ``<pre>`` block.
+
+    Crash synopses may arrive as ``str`` (from the result database) or as
+    ``bytes`` (from a live monitor); monitor data is always raw bytes. Decode
+    leniently so the original content is displayed instead of a Python repr
+    or hex dump. Jinja's auto-escaping still applies to the result.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        if isinstance(value, memoryview):
+            value = value.tobytes()
+        elif isinstance(value, bytearray):
+            value = bytes(value)
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _record_data(record):
+    """Return the raw bytes payload of a monitor-data record or raw blob."""
+    if isinstance(record, dict):
+        data = record.get("data", record)
+    else:
+        data = getattr(record, "data", record)
+    if isinstance(data, memoryview):
+        return data.tobytes()
+    if isinstance(data, bytearray):
+        return bytes(data)
+    return data
+
+
+def _monitor_data_records(session, test_case_id):
+    """Return the monitor data records for a test case.
+
+    Works with both :class:`~boofuzz.sessions.session.Session` (live run,
+    in-memory map) and :class:`~boofuzz.sessions.session_info.SessionInfo`
+    (result database reopened with ``boo open``), as well as lightweight
+    test doubles that only expose the ``monitor_data`` mapping.
+    """
+    getter = getattr(session, "get_monitor_data", None)
+    if callable(getter):
+        return list(getter(test_case_id) or [])
+
+    data_map = getattr(session, "monitor_data", None)
+    if not data_map:
+        return []
+
+    blobs = data_map.get(test_case_id, []) if hasattr(data_map, "get") else []
+    return [{"monitor_name": "", "data": blob} for blob in blobs]
+
+
 @app.route(f"{prefix}/togglepause")
 def pause():
     # Flip our state
@@ -32,11 +87,34 @@ def pause():
 
 @app.route(f"{prefix}/test-case/<int:crash_id>")
 def test_case(crash_id):
+    try:
+        test_case = app.session.test_case_data(crash_id)
+    except exception.BoofuzzNoSuchTestCase:
+        test_case = None
+
     return render_template(
         "test-case.html",
-        crashinfo=app.session.procmon_results.get(crash_id, None),
-        test_case=app.session.test_case_data(crash_id),
+        crash_id=crash_id,
+        crashinfo=app.session.monitor_results.get(crash_id, None),
+        test_case=test_case,
+        monitor_data=_monitor_data_records(app.session, crash_id),
     )
+
+
+@app.route(f"{prefix}/test-case/<int:crash_id>/monitor-data/<int:data_index>")
+def test_case_monitor_data(crash_id, data_index):
+    """Serve one monitor-data payload as its original raw bytes.
+
+    This gives large or binary evidence (e.g. PCAP captures) an exact
+    download independent of the HTML rendering.
+    """
+    records = _monitor_data_records(app.session, crash_id)
+    if data_index < 0 or data_index >= len(records):
+        abort(404)
+    data = _record_data(records[data_index])
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        data = str(data).encode("utf-8", errors="replace")
+    return Response(bytes(data), mimetype="application/octet-stream")
 
 
 @app.route(f"{prefix}/api/current-test-case")
@@ -151,11 +229,16 @@ def _crash_summary_info():
     procmon_result_keys.sort()
     for key in procmon_result_keys:
         val = app.session.monitor_results[key]
+        # Crash synopses are normally strings, but normalize bytes too so the
+        # JSON API and the server-rendered table always receive text.
+        reasons = [raw_text_filter(reason) for reason in val] if val is not None else val
         status_bytes = "&nbsp;"
 
-        if key in app.session.monitor_data:
-            status_bytes = commify(app.session.netmon_results[key])
+        monitor_records = _monitor_data_records(app.session, key)
+        if monitor_records:
+            total_bytes = sum(len(_record_data(record)) for record in monitor_records)
+            status_bytes = commify(total_bytes)
 
-        crash = {"key": key, "reasons": val, "status_bytes": status_bytes}
+        crash = {"key": key, "reasons": reasons, "status_bytes": status_bytes}
         crashes.append(crash)
     return crashes

@@ -33,6 +33,9 @@ class NetworkMonitor(BaseMonitor, pedrpc.Client):
         self.server_options = {}
         self.host = host
         self.port = port
+        # Test case index passed to pre_send(); the RPC server names its
+        # per-case PCAP capture after this number and retrieve() needs it.
+        self._current_test_case_index = None
 
     def alive(self):
         """This method is forwarded to the RPC daemon."""
@@ -40,6 +43,8 @@ class NetworkMonitor(BaseMonitor, pedrpc.Client):
 
     def pre_send(self, target=None, fuzz_data_logger=None, session=None):
         """This method is forwarded to the RPC daemon."""
+        if session is not None:
+            self._current_test_case_index = session.total_mutant_index
         return self.__method_missing("pre_send", session.total_mutant_index)
 
     def post_send(self, target=None, fuzz_data_logger=None, session=None):
@@ -47,8 +52,16 @@ class NetworkMonitor(BaseMonitor, pedrpc.Client):
         return self.__method_missing("post_send")
 
     def retrieve_data(self):
-        """This method is forwarded to the RPC daemon."""
-        return self.__method_missing("retrieve")
+        """This method is forwarded to the RPC daemon.
+
+        The remote ``retrieve`` method expects the test case index that was
+        supplied to ``pre_send``; it is cached here so the BaseMonitor
+        ``retrieve_data()`` interface (called without arguments by Session)
+        can still fetch the right capture.
+        """
+        if self._current_test_case_index is None:
+            return self.__method_missing("retrieve")
+        return self.__method_missing("retrieve", self._current_test_case_index)
 
     def set_options(self, *args, **kwargs):
         """

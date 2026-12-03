@@ -174,6 +174,25 @@ class IFuzzLogger(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def log_monitor_data(self, test_case_index, monitor_name=None, data=None):
+        """
+        Records additional diagnostic data captured by a monitor for a test
+        case (e.g. a raw PCAP capture or monitor log dump).
+
+        The default implementation discards the data; backends that persist
+        monitor evidence (such as :class:`~boofuzz.fuzz_logger_db.FuzzLoggerDb`)
+        override it. This is not abstract so existing third-party logger
+        backends keep working.
+
+        :param test_case_index: Numeric index of the test case.
+        :param monitor_name: Name of the monitor that produced the data.
+        :param data: Raw captured content (bytes-like).
+
+        :return: None
+        :rtype: None
+        """
+        return None
+
     @abc.abstractmethod
     def close_test_case(self):
         """

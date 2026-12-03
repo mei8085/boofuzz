@@ -6,9 +6,23 @@ Upcomming
 Features
 ^^^^^^^^
 - Added Python 3.13 compatibility.
+- Monitor additional data (returned by ``BaseMonitor.retrieve_data``) is now
+  collected on the main fuzzing path and persisted verbatim (without the
+  send/recv size truncation) in a new ``monitor_data`` SQLite table. The
+  crash/test-case details page (``/test-case/<id>``) renders the evidence as
+  its original content, with a raw-bytes download link; reopening a run with
+  ``boo open <run>.db`` reads the data back.
 
 Fixes
 ^^^^^
+- The crash details page no longer fails when crash synopses are ``str``
+  (from the result database) instead of ``bytes``, and now works for sessions
+  reopened from existing result databases, including databases created before
+  the ``monitor_data`` table existed (missing table is treated as no data).
+- Monitor data retrieval errors from a single monitor are logged instead of
+  aborting the test case finalization.
+- The NetworkMonitor RPC client now passes the test case index to the remote
+  ``retrieve`` call so per-case PCAP data can be fetched.
 - The minimum supported Python version is now 3.9.
 
 v0.4.2

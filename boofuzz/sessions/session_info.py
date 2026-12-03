@@ -19,7 +19,18 @@ class SessionInfo:
 
     @property
     def monitor_data(self):
-        return {-1, "Monitor Data is not currently saved in the database"}
+        """Mapping of test case index to lists of raw monitor data blobs.
+
+        Data is read from the ``monitor_data`` table in the result database.
+        Databases written by older boofuzz versions without that table yield
+        an empty mapping.
+        """
+        return self._db_reader.monitor_data_map
+
+    def get_monitor_data(self, test_case_index):
+        """Return :class:`~boofuzz.data_monitor_data.DataMonitorData` records
+        for the given test case, including monitor name and raw content."""
+        return self._db_reader.get_monitor_data(test_case_index)
 
     @property
     def procmon_results(self):

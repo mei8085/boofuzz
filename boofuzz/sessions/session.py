@@ -30,6 +30,7 @@ from boofuzz import (
     pgraph,
     primitives,
 )
+from boofuzz.data_monitor_data import DataMonitorData
 from boofuzz.exception import BoofuzzFailure
 from boofuzz.monitors import CallbackMonitor
 from boofuzz.mutation_context import MutationContext
@@ -235,6 +236,8 @@ class Session(pgraph.Graph):
         self.monitor_results = {}  # map of test case indices to list of crash synopsis strings (failed cases only)
         # map of test case indices to list of supplement captured data (all cases where data was captured)
         self.monitor_data = {}
+        # Parallel to monitor_data: names of the monitors that produced each blob.
+        self._monitor_data_monitors = {}
         self.is_paused = False
         self.crashing_primitives = {}
         self.on_failure = event_hook.EventHook()
@@ -547,24 +550,78 @@ class Session(pgraph.Graph):
                         )
         return has_crashed
 
+    def get_monitor_data(self, test_case_index):
+        """Return the monitor data records captured for a test case.
+
+        The returned :class:`~boofuzz.data_monitor_data.DataMonitorData`
+        objects carry the raw, unmodified payloads (matching
+        :attr:`monitor_data`), together with the name of the producing
+        monitor. The web crash-details page uses this to render the evidence
+        as-is.
+
+        Args:
+            test_case_index (int): Test case index.
+
+        Returns:
+            list of boofuzz.data_monitor_data.DataMonitorData
+        """
+        blobs = self.monitor_data.get(test_case_index, [])
+        monitor_names = self._monitor_data_monitors.get(test_case_index, [])
+        records = []
+        for i, data in enumerate(blobs):
+            monitor_name = monitor_names[i] if i < len(monitor_names) else ""
+            records.append(DataMonitorData(test_case_index=test_case_index, monitor_name=monitor_name, data=data))
+        return records
+
     def _get_monitor_data(self, target):
         """Query monitors for any data they may want to add to this test case.
 
+        Captured payloads are kept in :attr:`monitor_data` for the live web
+        interface and persisted verbatim to the result database via
+        :class:`~boofuzz.fuzz_logger_db.FuzzLoggerDb`, so the evidence can be
+        read back when reopening a run (``boo open <run>.db``) and is shown on
+        the crash-details page.
+
+        A misbehaving monitor must not prevent the test case log from being
+        closed or the run from continuing, so per-monitor errors are logged.
+
         Args:
-            target (Target): Monitor to query data from.
+            target (Target): Target to query data from.
         """
         for monitor in target.monitors:
-            data = monitor.retrieve_data()
-            if data is not None and len(data) > 0:
-                self._fuzz_data_logger.log_info(
-                    "{0} captured {1} bytes of additional data for test case #{2}".format(
-                        str(monitor), len(data), self.total_mutant_index
-                    )
+            try:
+                data = monitor.retrieve_data()
+            except Exception:
+                self._fuzz_data_logger.log_error(
+                    "{0} raised an exception while retrieving additional data for "
+                    "test case #{1}:\n{2}".format(str(monitor), self.total_mutant_index, traceback.format_exc())
                 )
-                if self.total_mutant_index not in self.monitor_data:
-                    self.monitor_data[self.total_mutant_index] = []
+                continue
 
-                self.monitor_data[self.total_mutant_index] += [data]
+            if data is None:
+                continue
+
+            data = fuzz_logger_db.coerce_monitor_data_bytes(data)
+            if len(data) == 0:
+                continue
+
+            self._fuzz_data_logger.log_info(
+                "{0} captured {1} bytes of additional data for test case #{2}".format(
+                    str(monitor), len(data), self.total_mutant_index
+                )
+            )
+
+            index = self.total_mutant_index
+            self.monitor_data.setdefault(index, []).append(data)
+            self._monitor_data_monitors.setdefault(index, []).append(str(monitor))
+
+            try:
+                self._db_logger.log_monitor_data(test_case_index=index, monitor_name=str(monitor), data=data)
+            except Exception:
+                self._fuzz_data_logger.log_error(
+                    "Failed to persist additional monitor data for test case #{0} "
+                    "from {1}:\n{2}".format(index, str(monitor), traceback.format_exc())
+                )
 
     def _process_failures(self, target):
         """Process any failures in self.crash_synopses.
@@ -1469,6 +1526,7 @@ class Session(pgraph.Graph):
             self._check_for_passively_detected_failures(target=target, failure_already_detected=True)
         finally:
             self._process_failures(target=target)
+            self._get_monitor_data(target)
             self._fuzz_data_logger.close_test_case()
             self.export_file()
 
