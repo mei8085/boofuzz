@@ -226,8 +226,8 @@ class Session(pgraph.Graph):
         )
 
         self.total_num_mutations = 0  # total available protocol mutations (before combining multiple mutations)
-        self.total_mutant_index = 0  # index within all mutations iterated through, including skipped mutations
-        self.mutant_index = 0  # index within currently mutating element
+        self.total_mutant_index = 0  # 1-based position in the complete mutation sequence, including skipped mutations
+        self.mutant_index = 0  # 1-based position within the current request's flattened mutation sequence
         self.num_cases_actually_fuzzed = 0
         self.fuzz_node = None  # Request object currently being fuzzed
         self.current_test_case_name = ""
@@ -566,7 +566,30 @@ class Session(pgraph.Graph):
 
                 self.monitor_data[self.total_mutant_index] += [data]
 
-    def _process_failures(self, target):
+    def _current_element_mutation_position(self, mutation_context):
+        """Return the 1-based position of the current mutation within its element.
+
+        The per-element ``Mutation.index`` is the stable numbering used by test-case names and
+        name-based replay (see :meth:`Session._generate_test_case_from_named_mutations`), so it
+        stays aligned with the complete enumeration even when earlier elements of the same request
+        were already exhausted by a crash threshold.
+
+        Args:
+            mutation_context (MutationContext): Context of the test case currently being processed.
+
+        Returns:
+            int or None: 1-based mutation position within ``self.fuzz_node.mutant``, or None when
+            it cannot be determined (e.g. a feature check without a mutation context).
+        """
+        mutant = self.fuzz_node.mutant if self.fuzz_node is not None else None
+        if mutant is None or mutation_context is None:
+            return None
+        mutation = mutation_context.mutations.get(mutant.qualified_name)
+        if mutation is None:
+            return None
+        return mutation.index + 1
+
+    def _process_failures(self, target, mutation_context=None):
         """Process any failures in self.crash_synopses.
 
         If self.crash_synopses contains any entries, perform these failure-related actions:
@@ -579,6 +602,9 @@ class Session(pgraph.Graph):
 
         Args:
             target (Target): Target to restart if failure occurred.
+            mutation_context (MutationContext): Context of the test case just fuzzed. Used to
+                determine the current mutation's position within its element when an element-level
+                crash threshold skips the remaining mutations.
 
         Returns:
             bool: True if any failures were found; False otherwise.
@@ -604,6 +630,9 @@ class Session(pgraph.Graph):
                 self.fuzz_node.mutant is not None
                 and self.crashing_primitives[self.fuzz_node] >= self._crash_threshold_node
             ):
+                # self.mutant_index is the 1-based position within the request's flattened
+                # mutation stream and self.fuzz_node.get_num_mutations() is the request total,
+                # so the difference is exactly the number of request cases that remain.
                 skipped = max(0, self.fuzz_node.get_num_mutations() - self.mutant_index)
                 self._skip_current_node_after_current_test_case = True
                 self._fuzz_data_logger.open_test_step(
@@ -618,11 +647,22 @@ class Session(pgraph.Graph):
                 if not isinstance(self.fuzz_node.mutant, primitives.Group) and not isinstance(
                     self.fuzz_node.mutant, blocks.Repeat
                 ):
-                    skipped = max(0, self.fuzz_node.mutant.get_num_mutations() - self.mutant_index)
+                    # The threshold belongs to a single element (which may be nested inside a Block
+                    # or expanded through a Group). The skip count must be the number of mutations
+                    # remaining in THAT element's own sequence, not in the request-wide stream;
+                    # otherwise the global numbering of every later case drifts from the complete
+                    # enumeration and index-based replay/resume selects a different payload.
+                    element_position = self._current_element_mutation_position(mutation_context)
+                    if element_position is not None:
+                        skipped = max(0, self.fuzz_node.mutant.get_num_mutations() - element_position)
+                    else:
+                        skipped = max(0, self.fuzz_node.mutant.get_num_mutations() - self.mutant_index)
                     self._skip_current_element_after_current_test_case = True
                     self._fuzz_data_logger.open_test_step(
                         "Crash threshold reached for this element, exhausting {0} mutants.".format(skipped)
                     )
+                    # Advance both ordinals by exactly the skipped sequence positions so that the
+                    # next executed case keeps the number it would have in the full enumeration.
                     self.total_mutant_index += skipped
                     self.mutant_index += skipped
 
@@ -1468,7 +1508,7 @@ class Session(pgraph.Graph):
             self._fuzz_data_logger.log_fail(e.message)
             self._check_for_passively_detected_failures(target=target, failure_already_detected=True)
         finally:
-            self._process_failures(target=target)
+            self._process_failures(target=target, mutation_context=mutation_context)
             self._fuzz_data_logger.close_test_case()
             self.export_file()
 

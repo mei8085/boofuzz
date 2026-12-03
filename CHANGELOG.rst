@@ -10,6 +10,12 @@ Features
 Fixes
 ^^^^^
 - The minimum supported Python version is now 3.9.
+- Fixed test-case numbering drifting from the complete mutation enumeration after an element reached
+  ``crash_threshold_element`` and its remaining mutations were skipped. Skip accounting now uses the
+  current mutation's position within its own element (including elements nested in ``Block`` and
+  expanded through ``Group``), so number-based replay, session resume, progress statistics and the
+  ``index_start``/``index_end`` cutoff stay aligned with the full enumeration. Request-level
+  threshold skipping and the counting semantics of ``Block``, ``Group`` and ``Repeat`` are unchanged.
 
 v0.4.2
 ------
