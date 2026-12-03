@@ -1331,25 +1331,25 @@ class Session(pgraph.Graph):
             self._open_connection_keep_trying(target)
             self._pre_send(target)
 
+            # A single ProtocolSession is used for the whole test case, i.e. the whole message chain.
+            # This allows session variables set by a callback on one message to be referenced by later
+            # messages in the same test case.
+            protocol_session = ProtocolSession()
+            mutation_context.protocol_session = protocol_session
+
             for e in mutation_context.message_path[:-1]:
                 prev_node = self.nodes[e.src]
                 node = self.nodes[e.dst]
-                protocol_session = ProtocolSession(
-                    previous_message=prev_node,
-                    current_message=node,
-                )
-                mutation_context.protocol_session = protocol_session
+                protocol_session.previous_message = prev_node
+                protocol_session.current_message = node
                 self._fuzz_data_logger.open_test_step("Prep Node '{0}'".format(node.name))
                 callback_data = self._callback_current_node(node=node, edge=e, test_case_context=protocol_session)
                 self.transmit_normal(target, node, e, callback_data=callback_data, mutation_context=mutation_context)
 
             prev_node = self.nodes[mutation_context.message_path[-1].src]
             node = self.nodes[mutation_context.message_path[-1].dst]
-            protocol_session = ProtocolSession(
-                previous_message=prev_node,
-                current_message=node,
-            )
-            mutation_context.protocol_session = protocol_session
+            protocol_session.previous_message = prev_node
+            protocol_session.current_message = node
             callback_data = self._callback_current_node(
                 node=self.fuzz_node, edge=mutation_context.message_path[-1], test_case_context=protocol_session
             )
@@ -1426,25 +1426,25 @@ class Session(pgraph.Graph):
 
             self._pre_send(target)
 
+            # A single ProtocolSession is used for the whole test case, i.e. the whole message chain.
+            # This allows session variables set by a callback on one message to be referenced by later
+            # messages in the same test case.
+            protocol_session = ProtocolSession()
+            mutation_context.protocol_session = protocol_session
+
             for e in mutation_context.message_path[:-1]:
                 prev_node = self.nodes[e.src]
                 node = self.nodes[e.dst]
-                protocol_session = ProtocolSession(
-                    previous_message=prev_node,
-                    current_message=node,
-                )
-                mutation_context.protocol_session = protocol_session
+                protocol_session.previous_message = prev_node
+                protocol_session.current_message = node
                 callback_data = self._callback_current_node(node=node, edge=e, test_case_context=protocol_session)
                 self._fuzz_data_logger.open_test_step("Transmit Prep Node '{0}'".format(node.name))
                 self.transmit_normal(target, node, e, callback_data=callback_data, mutation_context=mutation_context)
 
             prev_node = self.nodes[mutation_context.message_path[-1].src]
             node = self.nodes[mutation_context.message_path[-1].dst]
-            protocol_session = ProtocolSession(
-                previous_message=prev_node,
-                current_message=node,
-            )
-            mutation_context.protocol_session = protocol_session
+            protocol_session.previous_message = prev_node
+            protocol_session.current_message = node
             callback_data = self._callback_current_node(
                 node=self.fuzz_node, edge=mutation_context.message_path[-1], test_case_context=protocol_session
             )

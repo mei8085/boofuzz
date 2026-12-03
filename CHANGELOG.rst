@@ -10,6 +10,8 @@ Features
 Fixes
 ^^^^^
 - The minimum supported Python version is now 3.9.
+- Session variables are now preserved across an entire test case's message chain, so a value saved by a callback
+  can be referenced by later messages in the same test case.
 
 v0.4.2
 ------
