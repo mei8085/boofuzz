@@ -138,7 +138,7 @@ class ProcessMonitorLocal(BaseMonitor):
         self.log("pre_send(%d)" % test_number, 10)
         self.test_number = test_number
 
-        if self.debugger_thread is None or not self.debugger_thread.is_alive():
+        if not self._target_is_running():
             self.start_target()
             self.debugger_thread.pre_send()
 
@@ -207,7 +207,15 @@ class ProcessMonitorLocal(BaseMonitor):
                     subprocess.Popen(command)
 
     def _target_is_running(self):
-        return self.debugger_thread is not None and self.debugger_thread.is_alive()
+        if self.debugger_thread is None:
+            return False
+        # The simple Linux debugger exposes a generation-aware check that also
+        # reports False after a death has been classified (before the thread
+        # fully exits).  Fall back to plain thread liveness for other debuggers.
+        is_active_generation = getattr(self.debugger_thread, "is_active_generation", None)
+        if callable(is_active_generation):
+            return is_active_generation()
+        return self.debugger_thread.is_alive()
 
     def restart_target(self, **kwargs):
         """

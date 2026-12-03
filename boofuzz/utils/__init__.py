@@ -1,3 +1,3 @@
-from . import crash_binning, dcerpc, scada
+from . import crash_binning, crash_classification, dcerpc, scada
 
-__all__ = ["crash_binning", "dcerpc", "scada"]
+__all__ = ["crash_binning", "crash_classification", "dcerpc", "scada"]

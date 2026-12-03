@@ -25,6 +25,28 @@
 import json
 from io import open
 
+from . import crash_classification
+from .crash_classification import (  # noqa: F401  (re-exported unified bucketing API)
+    CRASH_SIGNAL_NUMBERS,
+    CrashBucket,
+    CrashBucketRegistry,
+    CrashRecord,
+    ProcessExitInfo,
+    SanitizerFinding,
+    SanitizerReport,
+    build_crash_record,
+    classify_process_death,
+    compute_bucket_key,
+    is_crash_death,
+    normalize_target_source,
+    parse_decoded_returncode,
+    parse_process_exit,
+    parse_raw_wait_status,
+    parse_sanitizer_output,
+    render_crash_synopsis,
+    signal_name,
+)
+
 
 class CrashBinStruct:
     def __init__(self):
@@ -40,6 +62,10 @@ class CrashBinStruct:
         self.stack_unwind = []
         self.seh_unwind = []
         self.extra = None
+        # Unified Linux crash record (signal / exit status / Sanitizer summary /
+        # target source) when this struct backs a unified bucket entry.
+        self.crash_record = None
+        self.bucket_key = None
 
 
 class CrashBinning:
@@ -55,6 +81,50 @@ class CrashBinning:
         self.bins = {}
         self.last_crash = None
         self.pydbg = None
+        # Unified Linux bucketing: merges signal/exit status with Sanitizer
+        # summaries and target source into root-cause buckets.  This is
+        # independent of the legacy Windows/PyDbg exception-address ``bins``.
+        self.unified_buckets = crash_classification.CrashBucketRegistry()
+
+    def record_unified_crash(self, crash_record):
+        """Record a unified Linux :class:`~boofuzz.utils.crash_classification.CrashRecord`.
+
+        The record is added to the root-cause bucket registry (which merges
+        signal-only and Sanitizer-attributed presentations of the same defect
+        and de-duplicates repeated summaries).  A lightweight
+        :class:`CrashBinStruct` mirror is also stored under the bucket key in
+        the legacy ``bins`` mapping so existing tooling that walks ``bins`` can
+        discover unified crashes.
+
+        @type  crash_record: crash_classification.CrashRecord
+        @param crash_record: Unified crash record built by
+                             ``crash_classification.build_crash_record``.
+
+        @rtype: crash_classification.CrashBucket
+        @return: The bucket the record was grouped into.
+        """
+        bucket = self.unified_buckets.add(crash_record)
+
+        mirror = CrashBinStruct()
+        mirror.exception_module = (
+            crash_record.sanitizer.primary.sanitizer
+            if crash_record.sanitizer is not None and crash_record.sanitizer.primary is not None
+            else (crash_record.exit.signal_name or crash_record.root_cause_kind)
+        )
+        mirror.exception_address = 0
+        mirror.extra = crash_record.test_number
+        mirror.crash_record = crash_record
+        mirror.bucket_key = crash_record.bucket_key
+        mirror.context_dump = crash_record.synopsis
+        if crash_record.bucket_key not in self.bins:
+            self.bins[crash_record.bucket_key] = []
+        self.bins[crash_record.bucket_key].append(mirror)
+        self.last_crash = mirror
+        return bucket
+
+    def unified_crash_report(self):
+        """Return a human-readable report of all unified crash buckets."""
+        return self.unified_buckets.render_report()
 
     def record_crash(self, pydbg, extra=None):
         """
@@ -192,11 +262,12 @@ class CrashBinning:
         pydbg = self.pydbg
 
         self.last_crash = self.pydbg = None
-
-        json.dump(self.bins, open(file_name, "wb+"), default=lambda o: o.__dict__)
-
-        self.last_crash = last_crash
-        self.pydbg = pydbg
+        try:
+            with open(file_name, "w", encoding="utf-8") as dump_file:
+                json.dump(self.bins, dump_file, default=lambda o: o.__dict__)
+        finally:
+            self.last_crash = last_crash
+            self.pydbg = pydbg
 
         return self
 
